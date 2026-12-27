@@ -4,6 +4,8 @@ import { HttpError, NetworkError, TimeoutError, ValidationError } from "./errors
 import { check } from "./schema.js"
 import { buildURL, parseBaseURL } from "./url.js"
 
+export type HeaderValues = Record<string, string | undefined>
+
 export type TagfetchRequest = Omit<RequestInit, "method" | "headers" | "signal"> & {
   readonly url: string
   readonly method: string
@@ -23,6 +25,8 @@ export type Plugin = {
 export type RequestOptions = {
   /** Address of the API, such as "https://api.example.com/v1". */
   baseURL: string
+  /** Headers for every request to the origin of `baseURL`. A function is read again for each call. */
+  headers?: HeaderValues | (() => HeaderValues)
   /** Wrap every request, in this order. Default: none. */
   plugins?: readonly Plugin[]
   /** Sends the request and returns a Response for every status. Default: fetch. */
@@ -39,17 +43,24 @@ export type RequestInput = {
   readonly body?: unknown
 }
 
-export type Send = (endpoint: Endpoint, input: RequestInput, signal: AbortSignal) => Promise<unknown>
+export type Send = (
+  endpoint: Endpoint,
+  input: RequestInput,
+  signal: AbortSignal,
+  headers?: HeaderValues,
+) => Promise<unknown>
 
 export function createSend(options: RequestOptions): Send {
   const { plugins = [], transport = (request) => fetch(request.url, request) } = options
   const baseURL = parseBaseURL(options.baseURL)
   const origins = new Set([baseURL, ...(options.allowedOrigins ?? [])].map((url) => new URL(url).origin))
 
-  function runPlugins(index: number, request: TagfetchRequest, timeout: number): Promise<Response> {
+  function runPlugins(index: number, request: TagfetchRequest, shapes: Endpoint["options"]): Promise<Response> {
     const plugin = plugins[index]
-    if (!plugin) return attempt(request, timeout)
-    return plugin.handle(request, (changed) => runPlugins(index + 1, changed, timeout))
+    if (!plugin) return attempt(request, shapes.timeout ?? options.timeout ?? 30_000)
+    const next: Next = (changed) => runPlugins(index + 1, changed, shapes)
+    // `reads` is for `retry`. The public type leaves it out.
+    return plugin.handle(request, Object.assign(next, { reads: !!shapes.tags }))
   }
 
   async function attempt(request: TagfetchRequest, timeout: number): Promise<Response> {
@@ -84,9 +95,13 @@ export function createSend(options: RequestOptions): Send {
     }
   }
 
-  return async function send(endpoint, input, signal) {
+  return async function send(endpoint, input, signal, headersOfCall) {
     const name = nameOf(endpoint)
     const { options: shapes } = endpoint
+    // Read before the first wait, so that they fit the tags, which were read just now, and later changes don't count.
+    const clientHeaders = valuesOf(options.headers)
+    const endpointHeaders = valuesOf(shapes.headers, input)
+    const callHeaders = valuesOf(headersOfCall)
     const query = await check(shapes.query, input.query ?? {}, "request", `The query of ${name}`)
     const body = await check(shapes.body, input.body, "request", `The body of ${name}`)
     const url = buildURL(baseURL, endpoint, input.path, query as RequestInput["query"])
@@ -94,6 +109,9 @@ export function createSend(options: RequestOptions): Send {
     const headers = new Headers()
     const isForm = body instanceof FormData
     if (body !== undefined && !isForm) headers.set("Content-Type", "application/json")
+    if (url.origin === new URL(baseURL).origin) setHeaders(headers, name, clientHeaders)
+    setHeaders(headers, name, endpointHeaders)
+    setHeaders(headers, name, callHeaders)
     const request: TagfetchRequest = {
       url: url.href,
       method: endpoint.method,
@@ -104,7 +122,7 @@ export function createSend(options: RequestOptions): Send {
       body: isForm ? body : JSON.stringify(body),
     }
 
-    const response = await runPlugins(0, request, shapes.timeout ?? options.timeout ?? 30_000)
+    const response = await runPlugins(0, request, shapes)
     if (!response.ok) throw await httpError(name, response)
     const text = await response.text()
     let data: unknown
@@ -115,6 +133,21 @@ export function createSend(options: RequestOptions): Send {
       throw new ValidationError(`${message} (${name}).`, "response", [{ path: [], message }])
     }
     return check(shapes.response, data, "response", `The response of ${name}`)
+  }
+}
+
+function valuesOf(headers: Endpoint["options"]["headers"], input?: RequestInput): HeaderValues {
+  return { ...(typeof headers === "function" ? headers(input) : headers) }
+}
+
+export function setHeaders(headers: Headers, source: string, values: HeaderValues = {}): void {
+  for (const [name, value] of Object.entries(values)) {
+    try {
+      if (value !== undefined) headers.set(name, value)
+    } catch {
+      // The built-in error message repeats the value, which can be a token.
+      throw new Error(`${source}: the "${name}" header has characters in its name or value that headers can't hold.`)
+    }
   }
 }
 

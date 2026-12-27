@@ -1,11 +1,12 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react"
 import { http, HttpResponse } from "msw/http"
-import { StrictMode, version, type ReactNode } from "react"
-import { createClient, endpoint, HttpError, type Client } from "tagfetch"
+import type { SetupServer } from "msw/node"
+import { Component, StrictMode, useEffect, version, type ReactNode } from "react"
+import { createClient, endpoint, HttpError, type, type Client } from "tagfetch"
 import { TagfetchProvider, useMutation, useQuery } from "tagfetch/react"
 import { afterEach, describe, expect, vi } from "vitest"
 import { addTodo, getTodo, listTodos, updateTodo } from "./endpoints.js"
-import { todos } from "./fixtures/todos.js"
+import { todos, type Todo } from "./fixtures/todos.js"
 import { baseURL } from "./handlers.js"
 import { holdBack } from "./hold-back.js"
 import { test } from "./test.js"
@@ -110,18 +111,61 @@ describe("useQuery", () => {
     view.unmount()
     show(client, <List />)
     expect(text()).toBe("Buy milk,Call mom ")
+    await new Promise((resolve) => setTimeout(resolve, 20))
     expect(sent).toHaveLength(1)
   })
 
   test("an endpoint that is made inside a component doesn't cause a loop", async ({ client, sent }) => {
     function Inline() {
-      const query = useQuery(endpoint("GET", "/todos", { freshFor: 0 }))
+      const query = useQuery(endpoint("GET", "/todos", { tags: ["todos"], freshFor: 0 }))
       return query.isLoading ? "Loading" : "Done"
     }
     show(client, <Inline />)
     await shows("Done")
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(sent).toHaveLength(1)
+  })
+
+  test("another input with the same tags keeps the data without a request or a loop, and a reload uses it", async ({ client, sent }) => {
+    const forgetful = endpoint("GET", "/todos/:id", { response: type<Todo>(), tags: ["todo"] })
+    const renders = vi.fn()
+    function Page({ id }: { id: number }) {
+      renders()
+      const todo = useQuery(forgetful, { path: { id } })
+      return todo.data?.title ?? "No data"
+    }
+    const inside = (id: number) => (
+      <TagfetchProvider client={client}>
+        <Page id={id} />
+      </TagfetchProvider>
+    )
+    const view = render(inside(1))
+    await shows("Buy milk")
+    renders.mockClear()
+    view.rerender(inside(2))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(text()).toBe("Buy milk")
+    expect(renders).toHaveBeenCalledTimes(1)
+    expect(sent).toEqual(["GET /todos/1"])
+    act(() => client.invalidate(["todo"]))
+    await shows("Call mom")
+    expect(sent).toEqual(["GET /todos/1", "GET /todos/2"])
+  })
+
+  test("reads with a POST too", async ({ client, server, sent }) => {
+    server.use(http.post(`${baseURL}/search`, async ({ request }) => HttpResponse.json([await request.json()])))
+    const search = endpoint("POST", "/search", {
+      body: type<string>(),
+      response: type<string[]>(),
+      tags: ({ body }) => ["search", body],
+    })
+    function Results() {
+      const found = useQuery(search, { body: "milk" })
+      return found.data?.join() ?? "No data"
+    }
+    show(client, <Results />)
+    await shows("milk")
+    expect(sent).toEqual(["POST /search"])
   })
 
   test("client.clear() removes the data from the screen and loads again", async ({ client, server }) => {
@@ -160,6 +204,175 @@ describe("useQuery", () => {
     expect(() => render(<List />)).toThrow("<TagfetchProvider client={client}>")
     vi.restoreAllMocks()
     window.removeEventListener("error", quiet)
+  })
+})
+
+describe("tags that depend on more than the input", () => {
+  const setup = (server: SetupServer) => {
+    const settings = { language: "en" }
+    const client = createClient({ baseURL, headers: () => ({ "Accept-Language": settings.language }) })
+    const help = endpoint("GET", "/help", { response: type<string>(), tags: () => ["help", settings.language] })
+    server.use(http.get(`${baseURL}/help`, ({ request }) => HttpResponse.json(request.headers.get("Accept-Language"))))
+    function Help({ onMount }: { onMount?: () => void }) {
+      useEffect(() => onMount?.(), [])
+      return useQuery(help).data ?? "Loading"
+    }
+    return { client, settings, help, Help }
+  }
+
+  test.for(["invalidate", "clear"] as const)("%s shows the new language", async (how, { server, sent }) => {
+    const { client, settings, help, Help } = setup(server)
+    show(client, <Help />)
+    await shows("en")
+    settings.language = "hi"
+    act(() => (how === "clear" ? client.clear() : client.invalidate(["help"])))
+    await shows("hi")
+    expect(sent).toHaveLength(2)
+    settings.language = "en"
+    expect(client.getData(help)).toBe(how === "clear" ? undefined : "en")
+    act(() => client.invalidate(["help"]))
+    await shows("en")
+  })
+
+  test.for(["invalidate", "clear"] as const)("%s also does while the old one still loads", async (how, { server }) => {
+    const { client, settings, Help } = setup(server)
+    show(client, <Help />)
+    settings.language = "hi"
+    act(() => (how === "clear" ? client.clear() : client.invalidate(["help"])))
+    await shows("hi")
+  })
+
+  test("also when the first answer arrives before `invalidate`", async ({ server }) => {
+    const { client, settings, Help } = setup(server)
+    const answer = holdBack(server, "/help")
+    show(client, <Help />)
+    await answer.arrived(1)
+    settings.language = "hi"
+    await act(() => answer.answer(0, "en"))
+    expect(text()).toBe("Loading")
+    await answer.arrived(2)
+    await act(() => answer.answer(1, "hi"))
+    expect(text()).toBe("hi")
+  })
+
+  test("also while a save with an early change is running", async ({ server }) => {
+    const { client, settings, help, Help } = setup(server)
+    const post = holdBack(server, "/todos", "post")
+    show(client, <Help />)
+    await shows("en")
+    const optimistic = (cache: Pick<Client, "setData">) => cache.setData(help, {}, (data) => `${data}!`)
+    const saving = client.fetch(addTodo, { body: { title: "Read" } }, { optimistic })
+    await shows("en!")
+    settings.language = "hi"
+    act(() => client.invalidate(["help"]))
+    await shows("hi")
+    post.answer(0, {})
+    await act(() => saving)
+    settings.language = "en"
+    act(() => client.invalidate(["help"]))
+    await shows("en")
+  })
+
+  test.for(["invalidate", "clear"] as const)("%s loads all components that shared data and no longer do", async (how, { server }) => {
+    const { client, settings } = setup(server)
+    const page = endpoint("GET", "/help", {
+      query: type<{ language?: string }>(),
+      response: type<string>(),
+      tags: ({ query }) => ["help", query?.language ?? settings.language],
+      headers: ({ query }) => (query?.language ? { "Accept-Language": query.language } : {}),
+    })
+    const Page = ({ language }: { language?: string }) => `${useQuery(page, { query: { language } }).data ?? "Loading"} `
+    show(client, [<Page key="1" />, <Page key="2" language="en" />, <Page key="3" />])
+    await shows("en en en ")
+    settings.language = "hi"
+    act(() => (how === "clear" ? client.clear() : client.invalidate(["help"])))
+    expect(text()).toBe(how === "clear" ? "Loading Loading Loading " : "Loading en Loading ")
+    await shows("hi en hi ")
+  })
+
+  test.for(["invalidate", "clear"] as const)("%s uses the newest input of a component whose tags didn't change with it", async (how, { server, sent }) => {
+    const { client, settings } = setup(server)
+    const page = endpoint("GET", "/help", {
+      query: type<{ language?: string }>(),
+      response: type<string>(),
+      tags: ({ query }) => ["help", query?.language ?? settings.language],
+      headers: ({ query }) => (query?.language ? { "Accept-Language": query.language } : {}),
+    })
+    const Page = ({ language }: { language?: string }) => useQuery(page, { query: { language } }).data ?? "Loading"
+    const inside = (language?: string) => (
+      <TagfetchProvider client={client}>
+        <Page language={language} />
+      </TagfetchProvider>
+    )
+    const view = render(inside())
+    await shows("en")
+    view.rerender(inside("en"))
+    settings.language = "hi"
+    act(() => (how === "clear" ? client.clear() : client.invalidate(["help"])))
+    await vi.waitFor(() => expect(sent).toEqual(["GET /help", "GET /help?language=en"]))
+    await shows("en")
+  })
+
+  test("tags that throw reach the error boundary", async ({ server }) => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    const { client } = setup(server)
+    let user: { name: string } | undefined = { name: "Mia" }
+    const profile = endpoint("GET", "/help", { response: type<string>(), tags: () => ["profile", user!.name] })
+    const Profile = () => useQuery(profile).data ?? "Loading"
+    class Boundary extends Component<{ children: ReactNode }> {
+      override state = { failed: false }
+      static getDerivedStateFromError = () => ({ failed: true })
+      override render = () => (this.state.failed ? "Failed" : this.props.children)
+    }
+    const view = show(client, <Boundary><Profile /></Boundary>)
+    await shows("en")
+    user = undefined
+    act(() => client.invalidate(["profile"]))
+    expect(text()).toBe("Failed")
+    view.unmount()
+    show(client, <Boundary><Profile /></Boundary>)
+    expect(text()).toBe("Failed")
+    vi.restoreAllMocks()
+  })
+
+  test("without a change, `invalidate` only renders for the new data", async ({ server }) => {
+    const { client, help } = setup(server)
+    const Counted = vi.fn(() => useQuery(help).data ?? "Loading")
+    render(<TagfetchProvider client={client}><Counted /></TagfetchProvider>)
+    await shows("en")
+    Counted.mockClear()
+    act(() => client.invalidate(["help"]))
+    expect(Counted).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(Counted).toHaveBeenCalledTimes(1))
+  })
+
+  test("many changes in a row, each before the data is there, show the last one", async ({ server }) => {
+    const { client, settings, Help } = setup(server)
+    show(client, <Help />)
+    for (const language of ["hi", "de", "fr", "es", "it", "pt", "ja"]) {
+      settings.language = language
+      act(() => client.invalidate(["help"]))
+    }
+    await shows("ja")
+  })
+
+  test("tags that differ every time are an error, not endless renders or requests", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    let time = 0
+    const transport = vi.fn(async () => Response.json("data"))
+    const latest = endpoint("GET", "/latest", { tags: () => ["latest", ++time] })
+    const Latest = () => String(useQuery(latest).data)
+    expect(() => show(createClient({ baseURL, transport }), <Latest />)).toThrow("Maximum update depth exceeded")
+    expect(transport).not.toHaveBeenCalled()
+    vi.restoreAllMocks()
+  })
+
+  test("a change while the component mounts doesn't leave it loading", async ({ server }) => {
+    const { client, settings, Help } = setup(server)
+    show(client, <Help onMount={() => void (settings.language = "hi")} />)
+    await vi.waitFor(() => expect(text()).not.toBe("Loading"))
+    act(() => client.invalidate(["help"]))
+    await shows("hi")
   })
 })
 
@@ -203,6 +416,40 @@ describe("useMutation", () => {
     expect(text()).toBe("Add")
     await vi.waitFor(() => expect(isPending()).toBe(false))
     expect(text()).toBe("Add")
+  })
+
+  test("headers go with that one call, and win over the client's", async ({ server }) => {
+    const seen: (string | null)[] = []
+    server.use(
+      http.post(`${baseURL}/todos`, ({ request }) => {
+        seen.push(request.headers.get("X-Who"))
+        return HttpResponse.json({})
+      }),
+    )
+    const client = createClient({ baseURL, headers: { "X-Who": "client" } })
+    const wrapper = (props: { children: ReactNode }) => <TagfetchProvider client={client} {...props} />
+    const { mutate } = renderHook(() => useMutation(addTodo), { wrapper }).result.current
+    const input = { body: { title: "Read" } }
+    await act(async () => mutate(input, { headers: { "X-Who": "call" } }))
+    await act(async () => mutate(input))
+    expect(seen).toEqual(["call", "client"])
+  })
+
+  test("`invalidates` that throws shows its error, and an early change never shows", async ({ client, sent }) => {
+    const add = endpoint("POST", "/todos", {
+      invalidates: () => {
+        throw new Error("no list")
+      },
+    })
+    function Save() {
+      const save = useMutation(add, { optimistic: (cache) => cache.setData(listTodos, {}, () => []) })
+      return <button onClick={() => save.mutate()}>{`${save.isPending} ${save.error?.message}`}</button>
+    }
+    show(client, [<List key="1" />, <Save key="2" />])
+    await shows("Buy milk,Call mom false undefined")
+    click()
+    await shows("Buy milk,Call mom false no list")
+    expect(sent).toEqual(["GET /todos"])
   })
 
   test("mutate can be awaited", async ({ client, server }) => {

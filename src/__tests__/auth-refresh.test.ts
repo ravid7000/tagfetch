@@ -2,6 +2,7 @@ import { http, HttpResponse } from "msw/http"
 import { delay } from "msw/utils/delay"
 import { createClient, endpoint, HttpError, TimeoutError, type Client, type TagfetchRequest } from "tagfetch"
 import { authRefresh } from "tagfetch/auth-refresh"
+import { retry } from "tagfetch/retry"
 import { beforeEach, describe, expect, vi } from "vitest"
 import { addTodo, getTodo, listTodos } from "./endpoints.js"
 import { todos } from "./fixtures/todos.js"
@@ -306,6 +307,24 @@ describe("logged out", () => {
 })
 
 describe("custom headers and signs", () => {
+  test("a repeat, also one by `retry`, sends the client's and the call's headers as they were", async ({ server }) => {
+    const busy = () => new HttpResponse(null, { status: 503, headers: { "Retry-After": "0" } })
+    let count = 0
+    const plugins = [authRefresh({ getToken: () => "old", refresh: async () => good }), retry()]
+    const client = createClient({ baseURL, plugins, headers: () => ({ "X-Client": `${++count}` }) })
+    const [first, last] = [["Bearer old", "1", "a"], [`Bearer ${good}`, "1", "a"]]
+    const answers = [() => new HttpResponse(null, { status: 401 }), busy, () => HttpResponse.json([])]
+    const sent: (string | null)[][] = []
+    server.use(
+      http.get(`${baseURL}/todos`, ({ request: { headers } }) => {
+        sent.push(["Authorization", "X-Client", "X-Call"].map((name) => headers.get(name)))
+        return answers.shift()!()
+      }),
+    )
+    await client.fetch(listTodos, {}, { headers: { "X-Call": "a" } })
+    expect(sent).toEqual([first, last, last])
+  })
+
   test("headers replaces Authorization, and shouldRefresh replaces the 401 check", async ({ server }) => {
     server.use(
       http.get(`${baseURL}/todos`, ({ request }) => {
@@ -357,7 +376,7 @@ describe("the token stays private", () => {
       }),
     )
     const { client, refresh } = setup({ token: good })
-    await expect(client.fetch(endpoint("GET", url))).rejects.toMatchObject({ status: 401 })
+    await expect(client.fetch(endpoint("GET", url, { tags: ["x"] }))).rejects.toMatchObject({ status: 401 })
     expect([...headers!.values()].join()).not.toContain(good)
     expect(refresh).not.toHaveBeenCalled()
   })
@@ -387,7 +406,7 @@ describe("the token stays private", () => {
       "Error",
       "NetworkError",
     ])
-    expect((errors[2] as Error).message).toContain('the value for the "Authorization" header')
+    expect((errors[2] as Error).message).toContain('authRefresh: the "Authorization" header has characters')
     for (const error of errors) {
       const { message, stack, cause } = error as Error
       expect(JSON.stringify([message, stack, cause, error])).not.toContain(secret)
